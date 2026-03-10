@@ -1,0 +1,517 @@
+import React, { useState, useEffect } from 'react';
+import { 
+  Users, 
+  BookOpen, 
+  Lightbulb, 
+  MessageSquare, 
+  Award, 
+  Settings, 
+  ChevronRight, 
+  PlusCircle, 
+  Save, 
+  Download,
+  Calendar,
+  Layout,
+  Accessibility,
+  CheckCircle2,
+  AlertCircle,
+  Link as LinkIcon,
+  FileText,
+  Video,
+  ExternalLink,
+  Archive,
+  History,
+  Wifi,
+  WifiOff
+} from 'lucide-react';
+
+// Firebase Imports
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInWithCustomToken, 
+  signInAnonymously, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  addDoc,
+  onSnapshot, 
+  query, 
+  updateDoc,
+  serverTimestamp 
+} from 'firebase/firestore';
+
+// --- Firebase Configuration & Initialization ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' 
+  ? JSON.parse(__firebase_config) 
+  : { apiKey: "", authDomain: "", projectId: "", storageBucket: "", messagingSenderId: "", appId: "" };
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+const App = () => {
+  // --- Auth & Connection State ---
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  // --- App Logic State ---
+  const [activeGrade, setActiveGrade] = useState('K');
+  const [activeTab, setActiveTab] = useState('workshop');
+  const [showSavedToast, setShowSavedToast] = useState(false);
+  const [sessions, setSessions] = useState([]);
+  const [activeSessionId, setActiveSessionId] = useState(null);
+  
+  // Local state for the current session being edited
+  const [currentSession, setCurrentSession] = useState({
+    title: 'New Planning Session',
+    grade: 'K',
+    notes: '',
+    workshop: {
+      'mini-lesson': '',
+      'work-time': '',
+      'share-closure': ''
+    },
+    resources: []
+  });
+
+  // --- Static Content Data ---
+  const grades = ['K', '1', '2', '3', '4', '5', '6'];
+
+  const contentTips = {
+    'K': { math: 'Use concrete manipulatives (counters, blocks) for every new concept.', literacy: 'Focus on phonemic awareness, concepts of print, and letter-sound correspondence.' },
+    '1': { math: 'Transition from concrete to representational (drawings). Focus on addition/subtraction within 20.', literacy: 'Building decoding fluency and identifying main characters/settings.' },
+    '2': { math: 'Mastering place value up to 1,000 and addition/subtraction with regrouping.', literacy: 'Transitioning to reading for meaning and understanding story structure.' },
+    '3': { math: 'Foundational multiplication and division; introduction to fractions.', literacy: 'Finding the main idea and supporting details in informational texts.' },
+    '4': { math: 'Multi-digit multiplication and long division; decimals and fraction equivalence.', literacy: 'Inferencing and analyzing complex text structures (cause/effect).' },
+    '5': { math: 'Volume concepts and coordinate planes; adding/subtracting fractions with unlike denominators.', literacy: 'Analyzing multiple perspectives and comparing/contrasting themes.' },
+    '6': { math: 'Ratios, rates, and foundational algebraic expressions.', literacy: 'Evaluating argumentative claims and using textual evidence for support.' },
+  };
+
+  const sentenceStems = [
+    "I agree with [Name] because the data shows...",
+    "I'd like to build on that idea by adding...",
+    "Based on the student work samples, I notice that...",
+    "A strategy that might support our ELL/ML students is...",
+    "I wonder if we could modify this specific task by...",
+    "How does this activity align with our learning target?"
+  ];
+
+  const workshopStages = [
+    { id: 'mini-lesson', title: 'Mini-Lesson (10-15m)', focus: 'Direct instruction of a specific skill or strategy.', tips: 'Keep it tight. Model the "I Do" clearly with a think-aloud.' },
+    { id: 'work-time', title: 'Work Time (30-40m)', focus: 'Independent or small group practice.', tips: 'Confer with students. This is when small group differentiated instruction happens.' },
+    { id: 'share-closure', title: 'Share & Closure (5-10m)', focus: 'Reflecting on the learning and checking for understanding.', tips: 'Highlight student work that explicitly meets the success criteria.' }
+  ];
+
+  // --- Auth & Initial Sync ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Authentication Error:", err);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // --- Subscription to All Sessions ---
+  useEffect(() => {
+    if (!user) return;
+
+    const sessionsRef = collection(db, 'artifacts', appId, 'public', 'data', 'sessions');
+    const unsubscribe = onSnapshot(sessionsRef, (snapshot) => {
+      const docs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setSessions(docs);
+    }, (err) => console.error("Firestore Listen Error:", err));
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- Sync Active Session Data ---
+  useEffect(() => {
+    if (!user || !activeSessionId) return;
+
+    const sessionRef = doc(db, 'artifacts', appId, 'public', 'data', 'sessions', activeSessionId);
+    const unsubscribe = onSnapshot(sessionRef, (snapshot) => {
+      if (snapshot.exists()) {
+        const data = snapshot.data();
+        setCurrentSession(data);
+        setActiveGrade(data.grade);
+      }
+    }, (err) => console.error("Active Session Sync Error:", err));
+
+    return () => unsubscribe();
+  }, [user, activeSessionId]);
+
+  // --- Database Operations ---
+  const handleCreateSession = async () => {
+    if (!user) return;
+    try {
+      const newSession = {
+        title: `Planning: ${new Date().toLocaleDateString()}`,
+        grade: activeGrade,
+        notes: '',
+        workshop: { 'mini-lesson': '', 'work-time': '', 'share-closure': '' },
+        resources: [],
+        updatedAt: serverTimestamp(),
+        createdBy: user.uid
+      };
+      const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'sessions'), newSession);
+      setActiveSessionId(docRef.id);
+      setActiveTab('workshop');
+    } catch (err) {
+      console.error("Error creating session:", err);
+    }
+  };
+
+  const updateSessionField = async (path, value) => {
+    if (!user || !activeSessionId) return;
+    const sessionRef = doc(db, 'artifacts', appId, 'public', 'data', 'sessions', activeSessionId);
+    
+    // Remote update (Real-time listener will update local state)
+    try {
+      await updateDoc(sessionRef, { [path]: value, updatedAt: serverTimestamp() });
+    } catch (err) {
+      console.error("Update failed:", err);
+    }
+  };
+
+  const handleAddResource = async () => {
+    const title = prompt("Enter Resource Title (e.g., Slide Deck, Assessment):");
+    if (!title) return;
+    const url = prompt("Enter URL or Location (e.g., https://... or Room 302):");
+    const newRes = {
+      id: Date.now(),
+      title,
+      type: 'link',
+      category: 'General',
+      url: url || '#',
+      grade: activeGrade
+    };
+    const updatedResources = [...(currentSession.resources || []), newRes];
+    await updateSessionField('resources', updatedResources);
+  };
+
+  // --- Shared UI Layout Components ---
+  const SidebarItem = ({ id, icon: Icon, label }) => (
+    <button
+      onClick={() => setActiveTab(id)}
+      className={`w-full flex items-center space-x-3 p-3 rounded-xl transition-all ${
+        activeTab === id 
+          ? 'bg-amber-400 text-black shadow-md font-bold' 
+          : 'text-slate-300 hover:bg-white/10'
+      }`}
+    >
+      <Icon size={20} />
+      <span className="text-sm">{label}</span>
+    </button>
+  );
+
+  if (loading) return (
+    <div className="h-screen w-screen flex items-center justify-center bg-slate-950">
+      <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-amber-400"></div>
+    </div>
+  );
+
+  return (
+    <div className="flex h-screen bg-slate-50 text-slate-900 font-sans overflow-hidden">
+      {/* Sidebar - Black / Dark Theme */}
+      <aside className="w-72 bg-slate-950 border-r border-slate-800 flex flex-col p-4 shadow-2xl z-10">
+        <div className="flex items-center space-x-2 px-2 mb-8 mt-2">
+          <div className="bg-amber-400 p-2 rounded-lg">
+            <Users className="text-black" size={24} />
+          </div>
+          <h1 className="text-xl font-bold tracking-tight text-white italic">CollabPlan <span className="text-amber-400">Gold</span></h1>
+        </div>
+
+        <nav className="flex-1 space-y-1 overflow-y-auto">
+          <SidebarItem id="sessions" icon={History} label="All Sessions" />
+          <div className="h-4 border-b border-white/5 mb-4" />
+          <SidebarItem id="workshop" icon={Layout} label="Workshop Model" />
+          <SidebarItem id="inclusion" icon={Accessibility} label="Inclusion & Support" />
+          <SidebarItem id="content" icon={BookOpen} label="Content Tips" />
+          <SidebarItem id="stems" icon={MessageSquare} label="Sentence Stems" />
+          <SidebarItem id="resources" icon={LinkIcon} label="Resource Vault" />
+        </nav>
+
+        {/* Sync Status */}
+        <div className="mt-auto pt-4 border-t border-slate-800">
+          <div className="bg-slate-900 p-4 rounded-xl space-y-2">
+             <div className="flex items-center justify-between">
+                <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">School Cloud</p>
+                {user ? <Wifi size={12} className="text-amber-400" /> : <WifiOff size={12} className="text-red-500" />}
+             </div>
+             <p className="text-[10px] text-slate-400 truncate font-mono bg-black/30 p-1.5 rounded">User: {user?.uid.substring(0,8)}...</p>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <main className="flex-1 flex flex-col overflow-hidden">
+        {/* Header - White with Gold Highlights */}
+        <header className="h-20 bg-white border-b border-slate-200 px-8 flex items-center justify-between shrink-0">
+          <div className="flex items-center space-x-6">
+            {activeSessionId ? (
+              <input 
+                type="text" 
+                value={currentSession.title}
+                onChange={(e) => updateSessionField('title', e.target.value)}
+                className="text-2xl font-bold text-slate-900 bg-transparent border-none focus:ring-0 w-80"
+              />
+            ) : (
+              <h2 className="text-2xl font-bold text-slate-900">Select Planning Session</h2>
+            )}
+            <div className="h-8 w-px bg-slate-200" />
+            <div className="flex p-1 bg-slate-100 rounded-lg">
+              {grades.map(g => (
+                <button
+                  key={g}
+                  onClick={() => {
+                    setActiveGrade(g);
+                    if (activeSessionId) updateSessionField('grade', g);
+                  }}
+                  className={`px-3 py-1 rounded-md text-sm font-bold transition-all ${
+                    activeGrade === g ? 'bg-amber-400 text-black shadow-sm' : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  {g}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button 
+            onClick={handleCreateSession}
+            className="flex items-center space-x-2 px-5 py-2.5 bg-black text-amber-400 rounded-lg hover:bg-slate-800 transition-all shadow-md font-bold"
+          >
+            <PlusCircle size={18} />
+            <span>New Session</span>
+          </button>
+        </header>
+
+        {/* Dynamic Content Panel */}
+        <div className="flex-1 p-8 overflow-y-auto">
+          {!activeSessionId && activeTab !== 'sessions' ? (
+            <div className="h-full flex flex-col items-center justify-center text-center space-y-4">
+               <div className="p-8 bg-amber-50 rounded-full text-amber-500">
+                  <History size={64} strokeWidth={1.5} />
+               </div>
+               <h3 className="text-2xl font-bold text-slate-900">Ready to Plan?</h3>
+               <p className="text-slate-500 max-w-sm">Choose a previous session from the history or start a fresh one for today's meeting.</p>
+               <button onClick={() => setActiveTab('sessions')} className="bg-black text-amber-400 px-6 py-2 rounded-full font-bold hover:scale-105 transition-transform shadow-lg">View Archives</button>
+            </div>
+          ) : (
+            <div className="max-w-5xl mx-auto space-y-8 pb-12">
+              
+              {/* Session History Tab */}
+              {activeTab === 'sessions' && (
+                <div className="space-y-6">
+                  <h3 className="text-xl font-bold text-slate-900 flex items-center space-x-2">
+                    <History size={20} className="text-amber-500" />
+                    <span>School Planning Archive</span>
+                  </h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    {sessions.length === 0 ? (
+                      <p className="text-slate-400 italic py-10">No sessions recorded yet...</p>
+                    ) : (
+                      sessions.map(s => (
+                        <button 
+                          key={s.id}
+                          onClick={() => { setActiveSessionId(s.id); setActiveTab('workshop'); }}
+                          className={`p-6 bg-white border-2 rounded-2xl text-left transition-all hover:border-amber-300 ${
+                            activeSessionId === s.id ? 'border-amber-400 ring-4 ring-amber-50 bg-amber-50/20' : 'border-slate-100'
+                          }`}
+                        >
+                          <div className="flex justify-between items-start mb-3">
+                             <span className="px-2 py-1 bg-black text-amber-400 text-[10px] font-bold rounded uppercase tracking-tighter">Grade {s.grade}</span>
+                             <Calendar size={14} className="text-slate-400" />
+                          </div>
+                          <h4 className="font-bold text-slate-900 text-lg mb-1">{s.title || 'Untitled Session'}</h4>
+                          <p className="text-xs text-slate-500 truncate leading-relaxed">
+                            {s.notes || 'No summary notes recorded.'}
+                          </p>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Workshop Model Tab */}
+              {activeTab === 'workshop' && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                  {workshopStages.map((stage) => (
+                    <div key={stage.id} className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm border-t-4 border-t-amber-400">
+                      <h3 className="font-bold text-lg text-slate-900 mb-4">{stage.title}</h3>
+                      <div className="space-y-4">
+                        <textarea 
+                          value={currentSession.workshop?.[stage.id] || ''}
+                          onChange={(e) => updateSessionField(`workshop.${stage.id}`, e.target.value)}
+                          placeholder="Focus activities, modeling steps..."
+                          className="w-full text-sm p-4 border border-slate-100 bg-slate-50 rounded-xl h-48 focus:ring-2 focus:ring-amber-400 focus:bg-white transition-all outline-none resize-none"
+                        />
+                        <div className="flex items-start space-x-2 text-xs text-slate-600 font-medium">
+                          <Lightbulb size={14} className="text-amber-500 shrink-0 mt-0.5" />
+                          <span>{stage.tips}</span>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Inclusion & Modification Tab */}
+              {activeTab === 'inclusion' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                   <div className="bg-white p-7 rounded-2xl border border-slate-200 shadow-sm">
+                      <h3 className="font-bold text-xl text-slate-900 mb-6 flex items-center space-x-2">
+                        <AlertCircle className="text-amber-500" size={24} />
+                        <span>Accommodations</span>
+                      </h3>
+                      <div className="grid grid-cols-2 gap-3">
+                        {['Extended time', 'Visual scaffolds', 'Preferential seating', 'Audio support', 'Simplified instructions', 'Graphic organizers'].map(item => (
+                          <div key={item} className="flex items-center space-x-2 text-sm text-slate-700 bg-slate-50 p-3 rounded-lg border border-slate-100 hover:border-amber-200 transition-colors">
+                            <CheckCircle2 size={16} className="text-black shrink-0" />
+                            <span>{item}</span>
+                          </div>
+                        ))}
+                      </div>
+                   </div>
+                   <div className="bg-black p-8 rounded-2xl shadow-xl flex flex-col justify-center">
+                      <div className="bg-amber-400 w-12 h-12 rounded-xl flex items-center justify-center mb-6">
+                        <Settings className="text-black" size={24} />
+                      </div>
+                      <h3 className="text-xl font-bold text-white mb-2 italic">UDL Prompt for Teams</h3>
+                      <p className="text-slate-300 leading-relaxed italic border-l-2 border-amber-400 pl-4 text-sm">
+                        "How are we offering multiple means of representation? Can students demonstrate learning through speech, writing, or drawing today? Is the goal clear?"
+                      </p>
+                   </div>
+                </div>
+              )}
+
+              {/* Content Specific Strategy Tab */}
+              {activeTab === 'content' && (
+                <div className="bg-white p-10 rounded-2xl border border-slate-200 shadow-sm relative overflow-hidden">
+                  <div className="absolute top-0 right-0 w-48 h-48 bg-amber-400 opacity-5 rounded-full -mr-24 -mt-24" />
+                  <h3 className="text-2xl font-black text-slate-900 mb-8 uppercase tracking-tight border-b-2 border-amber-400 inline-block">Grade {activeGrade} Strategy Hub</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-10 mt-6">
+                    <div className="space-y-4">
+                      <div className="flex items-center space-x-3 text-black">
+                         <div className="p-2 bg-amber-400 rounded-lg"><BookOpen size={20} /></div>
+                         <h4 className="text-xl font-bold">Literacy Focus</h4>
+                      </div>
+                      <div className="bg-slate-50 p-6 rounded-2xl border border-slate-100 text-slate-800 leading-relaxed shadow-inner">
+                        {contentTips[activeGrade].literacy}
+                      </div>
+                    </div>
+                    <div className="space-y-4">
+                      <div className="flex items-center space-x-3 text-black">
+                         <div className="p-2 bg-amber-400 rounded-lg"><Settings size={20} /></div>
+                         <h4 className="text-xl font-bold">Math Focus</h4>
+                      </div>
+                      <div className="bg-slate-50 p-6 rounded-2xl border border-slate-100 text-slate-800 leading-relaxed shadow-inner">
+                        {contentTips[activeGrade].math}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Sentence Stems Tab */}
+              {activeTab === 'stems' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {sentenceStems.map((stem, idx) => (
+                    <div key={idx} className="p-5 bg-white border-2 border-slate-100 rounded-2xl hover:border-amber-400 transition-all cursor-default group shadow-sm">
+                      <span className="text-slate-800 font-semibold group-hover:text-black italic leading-snug">"{stem}"</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Resource Vault Tab */}
+              {activeTab === 'resources' && (
+                <div className="space-y-6">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xl font-bold text-slate-900">Digital Resource Vault</h3>
+                    <button onClick={handleAddResource} className="flex items-center space-x-2 px-5 py-2 bg-black text-white rounded-lg hover:bg-slate-800 transition-all font-bold">
+                      <PlusCircle size={16} />
+                      <span>Add Resource</span>
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                    {(currentSession.resources || []).length === 0 ? (
+                      <div className="col-span-3 text-center py-10 bg-white border-2 border-dashed border-slate-200 rounded-2xl text-slate-400">
+                        No resources linked to this session.
+                      </div>
+                    ) : (
+                      (currentSession.resources || []).map((resource) => (
+                        <div key={resource.id} className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow group">
+                          <div className="flex items-start justify-between mb-4">
+                             <div className="p-2 bg-amber-100 text-amber-600 rounded-lg group-hover:bg-amber-400 group-hover:text-black transition-colors">
+                              <FileText size={20} />
+                             </div>
+                             <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 bg-slate-50 px-2 py-1 rounded">{resource.category}</span>
+                          </div>
+                          <h4 className="font-bold text-slate-900 mb-4 h-12 overflow-hidden line-clamp-2">{resource.title}</h4>
+                          <a href={resource.url} target="_blank" rel="noopener noreferrer" className="w-full flex items-center justify-center space-x-2 py-3 bg-slate-950 text-amber-400 rounded-xl text-xs font-bold hover:bg-slate-800 transition-all">
+                            <span>Access Material</span>
+                            <ExternalLink size={12} />
+                          </a>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Team Reflection Card (Always Visible at bottom of active session) */}
+              <div className="bg-black text-white p-10 rounded-3xl shadow-2xl border-t-8 border-t-amber-400">
+                <div className="flex items-center justify-between mb-6">
+                  <div className="flex items-center space-x-4">
+                    <div className="bg-amber-400 p-3 rounded-2xl"><Award className="text-black" size={28} /></div>
+                    <div>
+                      <h3 className="text-2xl font-bold">Consensus & Decisions</h3>
+                      <p className="text-slate-400 text-sm">Action items and team reflection notes.</p>
+                    </div>
+                  </div>
+                </div>
+                <textarea 
+                  value={currentSession.notes || ''}
+                  onChange={(e) => updateSessionField('notes', e.target.value)}
+                  placeholder="Final grouping decisions, material distribution, and reflection on student outcomes..."
+                  className="w-full bg-slate-900 border border-slate-800 rounded-2xl p-6 text-slate-200 placeholder:text-slate-600 focus:ring-2 focus:ring-amber-400 outline-none min-h-[160px] text-lg leading-relaxed shadow-inner resize-none"
+                />
+              </div>
+
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Sync Notification */}
+      {showSavedToast && (
+        <div className="fixed bottom-8 right-8 bg-amber-400 text-black px-8 py-4 rounded-2xl shadow-2xl flex items-center space-x-3 animate-bounce border-2 border-black z-50">
+          <CheckCircle2 size={24} />
+          <span className="font-black italic text-lg uppercase tracking-tight">Synced Live!</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default App;
